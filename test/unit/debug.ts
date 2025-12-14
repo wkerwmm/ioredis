@@ -2,13 +2,20 @@ import rDebug = require("debug");
 import * as sinon from "sinon";
 import { expect } from "chai";
 import debug, {
+  addRedactionKeys,
   getStringValue,
   MAX_ARGUMENT_LENGTH,
+  parseLogLevel,
+  redactValue,
+  setGlobalContext,
+  setLogLevel,
 } from "../../lib/utils/debug";
 
 describe("utils/debug", () => {
   afterEach(() => {
     rDebug.enable(process.env.DEBUG || "");
+    setLogLevel("debug");
+    setGlobalContext({});
   });
 
   describe(".exports.getStringValue", () => {
@@ -75,6 +82,79 @@ describe("utils/debug", () => {
       expect(args.length).to.be.above(1);
       expect(args[1]).to.be.a("string");
       expect(args[1].length).to.equal(wantedArglen);
+    });
+  });
+
+  describe("log level handling", () => {
+    const dbgNS = "ioredis:debug-level";
+
+    beforeEach(() => {
+      rDebug.enable(dbgNS);
+    });
+
+    it("honors IOREDIS_LOG_LEVEL via setter", () => {
+      const logspy = sinon.spy();
+      const fn = debug("debug-level");
+
+      // @ts-expect-error
+      fn.log = logspy;
+
+      setLogLevel("warn");
+      fn("this should be suppressed");
+      expect(logspy.called).to.equal(false);
+
+      fn.warn("this should be logged");
+      expect(logspy.called).to.equal(true);
+    });
+
+    it("parses environment log levels case-insensitively", () => {
+      expect(parseLogLevel("ERROR")).to.equal("error");
+      expect(parseLogLevel("Warn")).to.equal("warn");
+      expect(parseLogLevel("invalid" as any)).to.be.undefined;
+    });
+  });
+
+  describe("context-aware logging", () => {
+    const dbgNS = "ioredis:debug-context";
+
+    beforeEach(() => {
+      rDebug.enable(dbgNS);
+      setLogLevel("trace");
+      setGlobalContext({});
+    });
+
+    it("merges global and local context while redacting sensitive keys", () => {
+      const logspy = sinon.spy();
+      const fn = debug("debug-context", { requestId: "abc" });
+
+      addRedactionKeys(["apiKey"]);
+
+      // @ts-expect-error
+      fn.log = logspy;
+
+      setGlobalContext({ tenant: "example", password: "secret" });
+
+      fn.info("context test", { apiKey: "123", nested: { token: "456" } });
+
+      expect(logspy.called).to.equal(true);
+      const callArgs = logspy.getCall(0).args.join(" ");
+      expect(callArgs).to.include("[context");
+      expect(callArgs).to.not.include("secret");
+      expect(callArgs).to.not.include("123");
+      expect(callArgs).to.not.include("456");
+      expect(callArgs).to.include("requestId");
+      expect(callArgs).to.include("tenant");
+    });
+  });
+
+  describe("redaction", () => {
+    it("redacts configured keys deeply", () => {
+      addRedactionKeys(["secretKey"]);
+      const payload = { outer: { secretKey: "value", open: "data" } } as const;
+      const redacted = redactValue(payload);
+
+      expect(redacted.outer.secretKey).to.equal("<REDACTED>");
+      expect(redacted.outer.open).to.equal("data");
     });
   });
 });
